@@ -1,0 +1,146 @@
+ObjC.import("Foundation");
+
+var STATE_DIR = ObjC.unwrap(
+  $("~/Library/Application Support/AIWeeklyPlanner").stringByExpandingTildeInPath
+);
+var STATE_PATH = STATE_DIR + "/pairs.json";
+
+function json(value) {
+  return JSON.stringify(value);
+}
+
+function readText(path) {
+  var error = Ref();
+  var value = $.NSString.stringWithContentsOfFileEncodingError(
+    $(path).stringByStandardizingPath,
+    $.NSUTF8StringEncoding,
+    error
+  );
+  if (!value) throw new Error("Cannot read JSON file: " + path);
+  return ObjC.unwrap(value);
+}
+
+function readState() {
+  try {
+    return JSON.parse(readText(STATE_PATH));
+  } catch (error) {
+    return {version: 1, pairs: {}};
+  }
+}
+
+function writeState(value) {
+  var manager = $.NSFileManager.defaultManager;
+  manager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+    STATE_DIR,
+    true,
+    $(),
+    null
+  );
+  var text = $(JSON.stringify(value, null, 2));
+  var ok = text.writeToFileAtomicallyEncodingError(
+    STATE_PATH,
+    true,
+    $.NSUTF8StringEncoding,
+    null
+  );
+  if (!ok) throw new Error("Cannot write local pairing state");
+}
+
+function requireConfirmation(args) {
+  if (args.indexOf("--confirmed") < 0) {
+    throw new Error("Refusing external write without --confirmed");
+  }
+}
+
+function getOrCreateCalendar(app, name) {
+  var found = app.calendars.whose({name: name})();
+  if (found.length > 0) return found[0];
+  var calendar = app.Calendar({name: name});
+  app.calendars.push(calendar);
+  return calendar;
+}
+
+function findEvent(app, pair) {
+  if (!pair || !pair.calendar || !pair.eventUid) return null;
+  var calendars = app.calendars.whose({name: pair.calendar})();
+  if (calendars.length === 0) return null;
+  var matches = calendars[0].events.whose({uid: pair.eventUid})();
+  return matches.length ? matches[0] : null;
+}
+
+function run(argv) {
+  var command = argv[0] || "help";
+  if (command === "check") {
+    return json({
+      status: "ok",
+      platform: "macos",
+      tool: "osascript",
+      message: "Apply operations may trigger a macOS Calendar permission request."
+    });
+  }
+
+  if (command !== "apply") {
+    return json({
+      status: "usage",
+      commands: ["check", "apply PLAN_JSON --confirmed"]
+    });
+  }
+
+  requireConfirmation(argv);
+  var path = argv[1];
+  if (!path) throw new Error("Missing plan JSON path");
+  var plan = JSON.parse(readText(path));
+  var events = plan.events || [];
+  var app = Application("Calendar");
+  app.includeStandardAdditions = true;
+  var state = readState();
+  var created = [];
+  var updated = [];
+  var failed = [];
+
+  events.forEach(function(item) {
+    try {
+      if (!item.pairKey || !item.calendar || !item.title || !item.start || !item.end) {
+        throw new Error("Missing required event field");
+      }
+      var calendar = getOrCreateCalendar(app, item.calendar);
+      var event = findEvent(app, state.pairs[item.pairKey]);
+      if (event) {
+        event.summary = item.title;
+        event.startDate = new Date(item.start);
+        event.endDate = new Date(item.end);
+        event.description = item.notes || "";
+        updated.push({pairKey: item.pairKey, eventUid: event.uid(), calendar: item.calendar});
+      } else {
+        event = app.Event({
+          summary: item.title,
+          startDate: new Date(item.start),
+          endDate: new Date(item.end),
+          description: item.notes || ""
+        });
+        calendar.events.push(event);
+        created.push({
+          pairKey: item.pairKey,
+          eventUid: event.uid(),
+          calendar: item.calendar
+        });
+      }
+      state.pairs[item.pairKey] = {
+        pairKey: item.pairKey,
+        eventUid: event.uid(),
+        calendar: item.calendar
+      };
+    } catch (error) {
+      failed.push({pairKey: item.pairKey || null, error: String(error)});
+    }
+  });
+
+  writeState(state);
+  return json({
+    status: failed.length ? "partial" : "ok",
+    statePath: STATE_PATH,
+    created: created,
+    updated: updated,
+    failed: failed
+  });
+}

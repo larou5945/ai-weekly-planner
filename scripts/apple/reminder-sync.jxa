@@ -1,0 +1,195 @@
+ObjC.import("Foundation");
+
+var STATE_DIR = ObjC.unwrap(
+  $("~/Library/Application Support/AIWeeklyPlanner").stringByExpandingTildeInPath
+);
+var STATE_PATH = STATE_DIR + "/pairs.json";
+
+function output(value) {
+  return JSON.stringify(value);
+}
+
+function readText(path) {
+  var error = Ref();
+  var value = $.NSString.stringWithContentsOfFileEncodingError(
+    $(path).stringByStandardizingPath,
+    $.NSUTF8StringEncoding,
+    error
+  );
+  if (!value) throw new Error("Cannot read file: " + path);
+  return ObjC.unwrap(value);
+}
+
+function readJson(path, fallback) {
+  try {
+    return JSON.parse(readText(path));
+  } catch (error) {
+    if (fallback !== undefined) return fallback;
+    throw error;
+  }
+}
+
+function writeJson(path, value) {
+  var manager = $.NSFileManager.defaultManager;
+  manager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(
+    STATE_DIR,
+    true,
+    $(),
+    null
+  );
+  var text = $(JSON.stringify(value, null, 2));
+  var ok = text.writeToFileAtomicallyEncodingError(
+    path,
+    true,
+    $.NSUTF8StringEncoding,
+    null
+  );
+  if (!ok) throw new Error("Cannot write local pairing state");
+}
+
+function requireConfirmation(args) {
+  if (args.indexOf("--confirmed") < 0) {
+    throw new Error("Refusing external write without --confirmed");
+  }
+}
+
+function getOrCreateList(app, name) {
+  var found = app.lists.whose({name: name})();
+  if (found.length > 0) return found[0];
+  var list = app.List({name: name});
+  app.lists.push(list);
+  return list;
+}
+
+function dateOnly(value) {
+  return new Date(value + "T12:00:00");
+}
+
+function findCalendarEvent(pair) {
+  var calendarApp = Application("Calendar");
+  var calendars = calendarApp.calendars.whose({name: pair.calendar})();
+  if (calendars.length === 0) return null;
+  var matches = calendars[0].events.whose({uid: pair.eventUid})();
+  return matches.length ? matches[0] : null;
+}
+
+function findReminder(app, pair) {
+  var lists = app.lists.whose({name: pair.list})();
+  if (lists.length === 0) return null;
+  var matches = lists[0].reminders.whose({id: pair.reminderId})();
+  return matches.length ? matches[0] : null;
+}
+
+function applyPlan(path) {
+  var plan = readJson(path);
+  var state = readJson(STATE_PATH, {version: 1, pairs: {}});
+  var app = Application("Reminders");
+  var created = [];
+  var updated = [];
+  var failed = [];
+  (plan.reminders || []).forEach(function(item) {
+    try {
+      var pair = state.pairs[item.pairKey];
+      if (!pair || !pair.eventUid) {
+        throw new Error("Missing calendar result for pairKey");
+      }
+      var list = getOrCreateList(app, item.list);
+      var reminder = findReminder(app, pair);
+      if (reminder) {
+        reminder.name = item.title;
+        reminder.body = item.notes || "";
+        reminder.alldayDueDate = dateOnly(item.date);
+        updated.push({pairKey: item.pairKey, reminderId: reminder.id()});
+      } else {
+        reminder = app.Reminder({
+          name: item.title,
+          body: item.notes || "",
+          alldayDueDate: dateOnly(item.date)
+        });
+        list.reminders.push(reminder);
+        created.push({pairKey: item.pairKey, reminderId: reminder.id()});
+      }
+      pair.reminderId = reminder.id();
+      pair.list = item.list;
+    } catch (error) {
+      failed.push({pairKey: item.pairKey || null, error: String(error)});
+    }
+  });
+  writeJson(STATE_PATH, state);
+  return {
+    status: failed.length ? "partial" : "ok",
+    created: created,
+    updated: updated,
+    failed: failed
+  };
+}
+
+function syncPairs() {
+  var state = readJson(STATE_PATH, {version: 1, pairs: {}});
+  var reminders = Application("Reminders");
+  var updated = [];
+  var missingEvents = [];
+  var missingReminders = [];
+  var failed = [];
+
+  Object.keys(state.pairs).forEach(function(key) {
+    var pair = state.pairs[key];
+    try {
+      var event = findCalendarEvent(pair);
+      if (!event) {
+        missingEvents.push({pairKey: key});
+        return;
+      }
+      var reminder = findReminder(reminders, pair);
+      if (!reminder) {
+        missingReminders.push({pairKey: key});
+        return;
+      }
+      var start = event.startDate();
+      reminder.alldayDueDate = new Date(
+        start.getFullYear(),
+        start.getMonth(),
+        start.getDate(),
+        12,
+        0,
+        0
+      );
+      var currentBody = reminder.body() || "";
+      var hours = String(start.getHours()).padStart(2, "0");
+      var minutes = String(start.getMinutes()).padStart(2, "0");
+      var related = "Related calendar time: " + hours + ":" + minutes;
+      var bodyWithoutOldTime = currentBody.replace(/^Related calendar time:.*(\r?\n)?/, "");
+      reminder.body = related + (bodyWithoutOldTime ? "\n" + bodyWithoutOldTime : "");
+      updated.push({pairKey: key, date: start.toISOString()});
+    } catch (error) {
+      failed.push({pairKey: key, error: String(error)});
+    }
+  });
+
+  return {
+    status: failed.length ? "partial" : "ok",
+    updated: updated,
+    missingEvents: missingEvents,
+    missingReminders: missingReminders,
+    failed: failed
+  };
+}
+
+function run(argv) {
+  var command = argv[0] || "help";
+  if (command === "check") {
+    return output({
+      status: "ok",
+      platform: "macos",
+      statePath: STATE_PATH,
+      message: "Apply and sync may trigger macOS Reminders and Calendar permission requests."
+    });
+  }
+  requireConfirmation(argv);
+  if (command === "apply") {
+    if (!argv[1]) throw new Error("Missing plan JSON path");
+    return output(applyPlan(argv[1]));
+  }
+  if (command === "sync") return output(syncPairs());
+  return output({status: "usage", commands: ["check", "apply PLAN_JSON --confirmed", "sync --confirmed"]});
+}

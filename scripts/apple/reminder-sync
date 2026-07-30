@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+if [ "$(uname -s 2>/dev/null || true)" != "Darwin" ]; then
+  printf '%s\n' '{"status":"unsupported","reason":"apple_sync_requires_macos"}'
+  exit 2
+fi
+
+if ! command -v osascript >/dev/null 2>&1; then
+  printf '%s\n' '{"status":"tool_missing","reason":"osascript_not_found"}'
+  exit 2
+fi
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec osascript -l JavaScript "$SCRIPT_DIR/reminder-sync.jxa" "$@"
+
